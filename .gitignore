@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+data/
+*.h5
+*.vec
+data.json
+meta.json
+arabic_embed.json
+*.aux
+*.log
+*.out
+*.synctex.gz
