@@ -175,9 +175,3 @@ OPENBLAS_NUM_THREADS=1 .venv/bin/python -m unittest discover -s tests -v
 ```
 
 Tests cover preprocessing, baseline behavior, target shifting, trimming, loss-gradient consistency, checkpoint resumption, and decoding boundaries. They do not establish translation quality.
-
-## Artifacts and AI assistance
-
-Datasets, HDF5 arrays, vocabulary metadata, and the baseline model are excluded by the current Git ignore rules; a fresh clone may not contain them. A saved Transformer checkpoint must also be supplied or trained before evaluation. This README documents the local implementation and does not imply that every artifact has been uploaded to GitHub.
-
-The student supplied the initial prototype and directed the project. Codex assistance included baseline and tokenizer implementation, Transformer debugging and changes, evaluation code and execution, figures, report drafting, and this README. AI-assisted work should not be presented as independently authored student code or writing. The final authorship and AI-use statements should describe the actual contributions and follow the course requirements.
