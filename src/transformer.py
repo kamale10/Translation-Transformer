@@ -1,6 +1,9 @@
 import numpy as np
 import h5py
 import json
+import argparse
+import pickle
+from pathlib import Path
 
 rng = np.random.default_rng(seed=42)
 
@@ -271,24 +274,22 @@ def layernorm_backward(dout, cache):
     return dx, dgamma, dbeta
 
 def embed_backward(dX, indices, vocab_size):
-    """
-    dX: (seq_len, embed_dim) gradient wrt embedded sequence
-    indices: (seq_len,) int array of vocab indices
-    vocab_size: number of tokens in vocab
-    """
+
     grad_embed = np.zeros((vocab_size, dX.shape[1]), dtype=np.float32)
-    np.add.at(grad_embed, indices, dX)  # scatter-add into vocab rows
+    np.add.at(grad_embed, indices, dX) 
     return grad_embed
 
-def cross_entropy_loss(output, ground):
-  return -np.mean(np.sum(ground * np.log(output + 1e-9), axis=1))
+def cross_entropy_loss(logits, ground):
+  shifted = logits - np.max(logits, axis=1, keepdims=True)
+  log_probs = shifted - np.log(np.sum(np.exp(shifted), axis=1, keepdims=True))
+  return -np.sum(ground * log_probs) / len(ground)
 
 def embedding(array, embeddings):
    return embeddings[array]
 
 def transformer_forward(X_pre, Y_pre, embed_len, seq_len, num_heads, weights):
-  X = embedding(X_pre, weights["en_embed"]) + positional_encoding(seq_len, embed_len)
-  Y = embedding(Y_pre, weights["ar_embed"]) + positional_encoding(seq_len, embed_len)
+  X = embedding(X_pre, weights["en_embed"]) + positional_encoding(len(X_pre), embed_len)
+  Y = embedding(Y_pre, weights["es_embed"]) + positional_encoding(len(Y_pre), embed_len)
 
   d_k = embed_len // num_heads
   O_enc, heads_enc = multi_head_forward(embed_len, seq_len, num_heads, X, weights['wq_list_enc'], weights['wk_list_enc'], weights['wv_list_enc'])
@@ -301,7 +302,7 @@ def transformer_forward(X_pre, Y_pre, embed_len, seq_len, num_heads, weights):
   res2 = z2_ffn1 + res1_norm
   res2_norm, cache2 = layernorm_forward(res2, weights['gamma2'], weights['beta2'])
 
-  O_dec, heads_dec = masked_multi_head_forward(embed_len, seq_len, num_heads, Y, weights['wq_list_dec'], weights['wk_list_dec'], weights['wv_list_dec'])
+  O_dec, heads_dec = masked_multi_head_forward(embed_len, len(Y_pre), num_heads, Y, weights['wq_list_dec'], weights['wk_list_dec'], weights['wv_list_dec'])
 
   res3 = O_dec + Y
   res3_norm, cache3 = layernorm_forward(res3, weights['gamma3'], weights['beta3'])
@@ -350,12 +351,11 @@ def transformer_forward(X_pre, Y_pre, embed_len, seq_len, num_heads, weights):
   return outputs
 
 def transformer_backward(embed_len, seq_len, num_heads, outputs, X_pre, Y_pre, ground, x_vocab_size, y_vocab_size, weights):
-  X = embedding(X_pre, weights["en_embed"]) + positional_encoding(seq_len, embed_len)
-  Y = embedding(Y_pre, weights["ar_embed"]) + positional_encoding(seq_len, embed_len)
+  X = embedding(X_pre, weights["en_embed"]) + positional_encoding(len(X_pre), embed_len)
+  Y = embedding(Y_pre, weights["es_embed"]) + positional_encoding(len(Y_pre), embed_len)
 
   d_k = embed_len // num_heads
-  loss = cross_entropy_loss(outputs['output_soft'], ground)
-  dL_O = outputs['output_soft'] - ground
+  dL_O = (outputs['output_soft'] - ground) / len(ground)
   dw_lin = outputs['res5_norm'].T @ dL_O
   db_lin = np.sum(dL_O, axis=0)
   dres5_norm = dL_O @ outputs['w_lin'].T
@@ -415,7 +415,7 @@ def transformer_backward(embed_len, seq_len, num_heads, outputs, X_pre, Y_pre, g
   derivatives['gamma5'] = dgamma5
   derivatives['beta5'] = dbeta5
   derivatives['en_embed'] = dX
-  derivatives['ar_embed'] = dY
+  derivatives['es_embed'] = dY
 
   return derivatives
 
@@ -425,8 +425,8 @@ def weight_init(embed_len, num_heads, x_vocab_size, y_vocab_size):
     
     weights = {}
 
-    ar_embed = np.random.uniform(-0.05, 0.05, (y_vocab_size, 128)).astype(np.float32)
-    en_embed = np.random.uniform(-0.05, 0.05, (x_vocab_size, 128)).astype(np.float32)
+    es_embed = rng.uniform(-0.05, 0.05, (y_vocab_size, embed_len)).astype(np.float32)
+    en_embed = rng.uniform(-0.05, 0.05, (x_vocab_size, embed_len)).astype(np.float32)
 
     wq_list_enc = []
     wk_list_enc = []
@@ -471,7 +471,7 @@ def weight_init(embed_len, num_heads, x_vocab_size, y_vocab_size):
     w_lin = rng.normal(0, np.sqrt(1 / embed_len), size=(embed_len, y_vocab_size))
     b_lin = np.zeros(y_vocab_size)
 
-    weights['ar_embed'] = ar_embed
+    weights['es_embed'] = es_embed
     weights['en_embed'] = en_embed
     weights['wq_list_enc'] = wq_list_enc
     weights['wk_list_enc'] = wk_list_enc
@@ -546,54 +546,160 @@ def adam_update(weights, adam_state, gradients, t, learning_rate=0.001, beta1=0.
             v_hat = adam_state["v"][key] / (1 - beta2**t)
 
             weights[key] -= learning_rate * m_hat / (np.sqrt(v_hat) + epsilon)
+  
 
 def make_ground(indices, vocab_size):
-  seq_len = len(indices)
-  ground = np.zeros((seq_len, vocab_size), dtype=np.float32)
-
-  # Shifted: ground[t] = indices[t-1]
-  for t in range(1, seq_len):
-      ground[t, indices[t - 1]] = 1.0
-  
+  ground = np.zeros((len(indices), vocab_size), dtype=np.float32)
+  ground[np.arange(len(indices)), indices] = 1.0
   return ground
 
-def training(X, Y, embed_len, seq_len, num_heads, x_vocab_size, y_vocab_size, t, epochs):
-  for i in range(epochs):
+def trim_sequence(sequence, length=None, pad_id=0):
+  sequence = np.asarray(sequence)
+  if sequence.ndim != 1:
+    raise ValueError("Expected a one-dimensional token sequence")
+  if length is None:
+    positions = np.flatnonzero(sequence != pad_id)
+    length = int(positions[-1]) + 1 if len(positions) else 0
+  if not isinstance(length, (int, np.integer)) or not 2 <= length <= len(sequence):
+    raise ValueError("Invalid sequence length; START and STOP must be retained")
+  if np.any(sequence[:length] == pad_id) or np.any(sequence[length:] != pad_id):
+    raise ValueError("Sequence length does not match trailing padding")
+  return sequence[:length]
+
+def training(X, Y, embed_len, seq_len, num_heads, x_vocab_size, y_vocab_size, t, epochs,
+             x_lengths=None, y_lengths=None, x_pad_id=0, y_pad_id=0,
+             learning_rate=0.00001, checkpoint_path=None, resume=False, vocabularies=None):
+  if len(X) != len(Y) or len(X) == 0:
+    raise ValueError("Expected nonempty aligned training data")
+  if x_lengths is not None and len(x_lengths) != len(X):
+    raise ValueError("Source lengths do not match training data")
+  if y_lengths is not None and len(y_lengths) != len(Y):
+    raise ValueError("Target lengths do not match training data")
+  if epochs < 1 or learning_rate <= 0:
+    raise ValueError("Epochs and learning rate must be positive")
+  config = (embed_len, num_heads, x_vocab_size, y_vocab_size)
+  completed_epochs = 0
+  if resume:
+    if checkpoint_path is None:
+      raise ValueError("Resume requires a checkpoint path")
+    with open(checkpoint_path, "rb") as f:
+      checkpoint = pickle.load(f)
+    if checkpoint["config"] != config or checkpoint["vocabularies"] != vocabularies:
+      raise ValueError("Checkpoint model or vocabularies do not match")
+    weights = checkpoint["weights"]
+    adam_state = checkpoint["adam_state"]
+    t = checkpoint["next_step"]
+    completed_epochs = checkpoint["completed_epochs"]
+  else:
+    weights = weight_init(embed_len, num_heads, x_vocab_size, y_vocab_size)
+    adam_state = adam_init(weights)
+  for i in range(completed_epochs, completed_epochs + epochs):
     loss = 0
     for a in range(len(X)):
-      weights = weight_init(embed_len, num_heads, x_vocab_size, y_vocab_size)
-      adam_state = adam_init(weights)
-      outputs = transformer_forward(X[a], Y[a], embed_len, seq_len, num_heads, weights)
-      gradients = transformer_backward(embed_len, seq_len, num_heads, outputs, X[a], Y[a], make_ground(Y[a], y_vocab_size), x_vocab_size, y_vocab_size, weights)
-      adam_update(weights, adam_state, gradients, t, 0.00001)
-      loss += cross_entropy_loss(outputs['output_soft'], make_ground(Y[a], y_vocab_size))
+      source = trim_sequence(X[a], None if x_lengths is None else x_lengths[a], x_pad_id)
+      target = trim_sequence(Y[a], None if y_lengths is None else y_lengths[a], y_pad_id)
+      decoder_input = target[:-1]
+      ground = make_ground(target[1:], y_vocab_size)
+      outputs = transformer_forward(source, decoder_input, embed_len, len(decoder_input), num_heads, weights)
+      gradients = transformer_backward(embed_len, len(decoder_input), num_heads, outputs, source, decoder_input,
+                                       ground, x_vocab_size, y_vocab_size, weights)
+      sentence_loss = cross_entropy_loss(outputs['output'], ground)
+      if not np.isfinite(sentence_loss):
+        raise FloatingPointError("Training loss is not finite")
+      adam_update(weights, adam_state, gradients, t, learning_rate)
+      loss += sentence_loss
       t += 1
-    print(i, loss)
+    print(f"Epoch {i + 1}: mean sentence loss = {loss / len(X):.4f}", flush=True)
+    if checkpoint_path is not None:
+      path = Path(checkpoint_path)
+      path.parent.mkdir(parents=True, exist_ok=True)
+      temporary_path = path.with_suffix(".tmp")
+      checkpoint = {
+          "weights": weights, "adam_state": adam_state, "next_step": t,
+          "completed_epochs": i + 1, "config": config,
+          "vocabularies": vocabularies,
+      }
+      with open(temporary_path, "wb") as f:
+        pickle.dump(checkpoint, f, protocol=pickle.HIGHEST_PROTOCOL)
+      temporary_path.replace(path)
+  return weights
+
+
+def greedy_decode(source, weights, num_heads, start_id=1, stop_id=2, pad_id=0, max_tokens=31):
+  if max_tokens < 1:
+    raise ValueError("max_tokens must be positive")
+  embed_len = weights["en_embed"].shape[1]
+  tokens = [start_id]
+  for _ in range(max_tokens):
+    outputs = transformer_forward(source, np.asarray(tokens), embed_len, len(tokens), num_heads, weights)
+    logits = outputs["output"][-1].copy()
+    logits[[start_id, pad_id]] = -np.inf
+    token = int(np.argmax(logits))
+    tokens.append(token)
+    if token == stop_id:
+      break
+  return np.asarray(tokens, dtype=np.int32)
+
+
+def evaluate(group, weights, en_lst, es_lst, num_heads, limit):
+  from sacrebleu.metrics import BLEU
+  count = min(limit, len(group["en_tokenized"]))
+  if count == 0:
+    return
+  predictions, references = [], []
+  total_loss, total_tokens = 0.0, 0
+  special = {"START", "STOP", "PAD"}
+  def text(tokens, vocabulary):
+    return " ".join(vocabulary[int(token)] for token in tokens if vocabulary[int(token)] not in special)
+  for index in range(count):
+    source = trim_sequence(group["en_tokenized"][index], group["en_lengths"][index], en_lst.index("PAD"))
+    target = trim_sequence(group["es_tokenized"][index], group["es_lengths"][index], es_lst.index("PAD"))
+    outputs = transformer_forward(source, target[:-1], weights["en_embed"].shape[1], len(target) - 1, num_heads, weights)
+    ground = make_ground(target[1:], len(es_lst))
+    total_loss += cross_entropy_loss(outputs["output"], ground) * len(ground)
+    total_tokens += len(ground)
+    decoded = greedy_decode(source, weights, num_heads, es_lst.index("START"), es_lst.index("STOP"), es_lst.index("PAD"))
+    predictions.append(text(decoded, es_lst))
+    references.append(text(target, es_lst))
+    if index < 3:
+      print(f"English: {text(source, en_lst)}\nReference: {references[-1]}\nPrediction: {predictions[-1]}", flush=True)
+  bleu = BLEU(tokenize="none")
+  score = bleu.corpus_score(predictions, [references])
+  print(f"{group.name}: {count} examples, token loss = {total_loss / total_tokens:.4f}, BLEU = {score.score:.4f}")
+  print(f"BLEU signature: {bleu.get_signature()}")
 
 
 def main():
-
-  embed_len = 128
-  seq_len = 120
-  num_heads = 8
-  t = 1
-  epochs = 10
-
-  with open("meta.json", "r", encoding="utf-8") as f:
+  data_dir = Path(__file__).resolve().parent
+  parser = argparse.ArgumentParser()
+  parser.add_argument("--examples", type=int, default=0)
+  parser.add_argument("--epochs", type=int, default=50)
+  parser.add_argument("--learning-rate", type=float, default=0.0001)
+  parser.add_argument("--checkpoint", type=Path, default=data_dir / "checkpoint.pkl")
+  parser.add_argument("--resume", action="store_true")
+  parser.add_argument("--eval-examples", type=int, default=10)
+  args = parser.parse_args()
+  if args.examples < 0 or args.eval_examples < 0:
+    parser.error("Example counts must be nonnegative; --examples 0 uses all training data")
+  with open(data_dir / "meta.json", "r", encoding="utf-8") as f:
     meta = json.load(f)
-    en_lst = meta["en_lst"]
-    ar_lst = meta["ar_lst"]
-  x_vocab_size = len(en_lst)
-  y_vocab_size = len(ar_lst)
-
-  with h5py.File("data.h5", "r") as f:
-    ar_tokenized = f["ar_tokenized"][:] 
-    en_tokenized = f["en_tokenized"][:]
-  print(ar_tokenized)
-  
-  training(en_tokenized, ar_tokenized, embed_len, seq_len, num_heads, x_vocab_size, y_vocab_size, t, epochs)
-      
+  en_lst, es_lst = meta["en_lst"], meta["es_lst"]
+  with h5py.File(data_dir / "data.h5", "r") as f:
+    train = f["train"]
+    n = min(args.examples, len(train["en_tokenized"])) if args.examples else len(train["en_tokenized"])
+    print(f"Training on {n:,} pairs from the training split", flush=True)
+    X, Y = train["en_tokenized"], train["es_tokenized"]
+    if n < len(X):
+      X, Y = X[:n], Y[:n]
+    weights = training(
+        X, Y, 128, 32, 8, len(en_lst), len(es_lst), 1, args.epochs,
+        train["en_lengths"][:n], train["es_lengths"][:n],
+        en_lst.index("PAD"), es_lst.index("PAD"), args.learning_rate,
+        args.checkpoint, args.resume, (en_lst, es_lst)
+    )
+    evaluate(train, weights, en_lst, es_lst, 8, min(n, args.eval_examples))
+    evaluate(f["dev"], weights, en_lst, es_lst, 8, args.eval_examples)
 
 
 if __name__ == "__main__":
-    main()
+  main()

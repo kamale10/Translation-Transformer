@@ -13,3 +13,4 @@ arabic_embed.json
 *.log
 *.out
 *.synctex.gz
+output/baseline_model.json
